@@ -1,0 +1,267 @@
+name: Publish Fork Android Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Build Android run ID (leave empty for latest successful run on branch)"
+        required: false
+        type: string
+        default: ""
+      branch:
+        description: "Branch to look up latest successful Build Android run when run_id is empty"
+        required: false
+        type: string
+        default: "dev"
+      tag:
+        description: "Release tag name (e.g. android-v1.7.8-20261203-touch-gestures)"
+        required: true
+        type: string
+      title:
+        description: "Release title (defaults to tag)"
+        required: false
+        type: string
+        default: ""
+      notes:
+        description: "Optional extra release notes"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Publish as a pre-release"
+        required: false
+        type: boolean
+        default: true
+      self_sign_release:
+        description: "Align and self-sign unsigned Release APK when signing secrets are not configured"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    name: Publish Android APKs to GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Resolve Build Android run
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          run_id="${INPUT_RUN_ID}"
+          if [[ -z "${run_id}" ]]; then
+            run_id="$(gh run list --repo "${GITHUB_REPOSITORY}" \
+              --workflow build-android.yml \
+              --branch "${INPUT_BRANCH}" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty')"
+          fi
+          if [[ -z "${run_id}" ]]; then
+            echo "Could not find a successful Build Android run." >&2
+            exit 1
+          fi
+
+          run_json="$(gh run view "${run_id}" --repo "${GITHUB_REPOSITORY}" \
+            --json databaseId,workflowName,headBranch,headSha,status,conclusion,url)"
+          conclusion="$(jq -r '.conclusion' <<< "${run_json}")"
+          if [[ "${conclusion}" != "success" ]]; then
+            echo "Run ${run_id} did not succeed (conclusion: ${conclusion})." >&2
+            exit 1
+          fi
+
+          {
+            echo "run_id=$(jq -r '.databaseId' <<< "${run_json}")"
+            echo "head_branch=$(jq -r '.headBranch' <<< "${run_json}")"
+            echo "head_sha=$(jq -r '.headSha' <<< "${run_json}")"
+            echo "run_url=$(jq -r '.url' <<< "${run_json}")"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download APK artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.resolve.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf artifacts release-assets
+          mkdir -p artifacts release-assets
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --dir artifacts
+          find artifacts -type f -name '*.apk' -print0 | while IFS= read -r -d '' apk; do
+            cp -f "${apk}" "release-assets/$(basename "${apk}")"
+          done
+          if ! compgen -G "release-assets/*.apk" >/dev/null; then
+            echo "No APK files found in run ${RUN_ID} artifacts." >&2
+            exit 1
+          fi
+          ls -lh release-assets
+
+      - name: Sign Release APK (optional)
+        id: sign
+        env:
+          INPUT_SELF_SIGN: ${{ inputs.self_sign_release }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unsigned_apk="$(find release-assets -maxdepth 1 -type f -name '*-unsigned-*.apk' | head -n 1 || true)"
+          if [[ -z "${unsigned_apk}" ]]; then
+            echo "signed_mode=none" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          has_secrets="false"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && \
+                -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            has_secrets="true"
+          fi
+
+          if [[ "${has_secrets}" != "true" && "${INPUT_SELF_SIGN}" != "true" ]]; then
+            echo "signed_mode=none" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          tools_dir=""
+          if [[ -d "${sdk_root}/build-tools" ]]; then
+            while IFS= read -r candidate; do
+              if [[ -x "${candidate}/zipalign" && -x "${candidate}/apksigner" ]]; then
+                tools_dir="${candidate}"
+              fi
+            done < <(find "${sdk_root}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V)
+          fi
+
+          if [[ -z "${tools_dir}" ]]; then
+            echo "No Android build-tools found under ${sdk_root}; skipping Release APK signing." >&2
+            echo "signed_mode=none" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          umask 077
+          sign_dir="$(mktemp -d "${RUNNER_TEMP}/crossdesk-fork-sign.XXXXXX")"
+          trap 'rm -rf -- "${sign_dir}"' EXIT
+
+          base_name="$(basename "${unsigned_apk}")"
+          if [[ "${has_secrets}" == "true" ]]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${sign_dir}/release.keystore"
+            ks_alias="${ANDROID_KEY_ALIAS}"
+            ks_pass_arg="env:ANDROID_KEYSTORE_PASSWORD"
+            key_pass_arg="env:ANDROID_KEY_PASSWORD"
+            out_name="${base_name/-unsigned-/-}"
+            signed_mode="repository-secret"
+          else
+            keytool -genkeypair \
+              -keystore "${sign_dir}/release.keystore" \
+              -storepass "crossdesk-fork" -keypass "crossdesk-fork" \
+              -alias "crossdesk-fork" -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=CrossDesk Fork Build, O=CrossDesk, C=US"
+            ks_alias="crossdesk-fork"
+            ks_pass_arg="pass:crossdesk-fork"
+            key_pass_arg="pass:crossdesk-fork"
+            out_name="${base_name/-unsigned-/-release-selfsigned-}"
+            signed_mode="self-signed"
+          fi
+
+          align_flags=(-P 16 -f 4)
+          verify_align_flags=(-c -P 16 4)
+          if ! "${tools_dir}/zipalign" "${align_flags[@]}" "${unsigned_apk}" "${sign_dir}/aligned.apk"; then
+            echo "zipalign -P 16 failed with ${tools_dir}; falling back to -p 4" >&2
+            align_flags=(-p -f 4)
+            verify_align_flags=(-c -p 4)
+            "${tools_dir}/zipalign" "${align_flags[@]}" "${unsigned_apk}" "${sign_dir}/aligned.apk"
+          fi
+
+          "${tools_dir}/apksigner" sign \
+            --ks "${sign_dir}/release.keystore" \
+            --ks-key-alias "${ks_alias}" \
+            --ks-pass "${ks_pass_arg}" --key-pass "${key_pass_arg}" \
+            --out "release-assets/${out_name}" \
+            "${sign_dir}/aligned.apk"
+
+          "${tools_dir}/apksigner" verify --print-certs "release-assets/${out_name}"
+          "${tools_dir}/zipalign" "${verify_align_flags[@]}" "release-assets/${out_name}"
+
+          {
+            echo "signed_mode=${signed_mode}"
+            echo "signed_apk=${out_name}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create or update GitHub Release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          RUN_ID: ${{ steps.resolve.outputs.run_id }}
+          RUN_URL: ${{ steps.resolve.outputs.run_url }}
+          HEAD_BRANCH: ${{ steps.resolve.outputs.head_branch }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          SIGNED_MODE: ${{ steps.sign.outputs.signed_mode }}
+          SIGNED_APK: ${{ steps.sign.outputs.signed_apk }}
+        run: |
+          set -euo pipefail
+          title="${INPUT_TITLE:-${INPUT_TAG}}"
+          short_sha="${HEAD_SHA:0:7}"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+
+          {
+            echo "Android arm64 (API 26+, 16 KB aligned) 构建产物。"
+            echo ""
+            echo "- 分支：\`${HEAD_BRANCH}\`"
+            echo "- 提交：[\`${short_sha}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${HEAD_SHA})"
+            echo "- 构建任务：[Build Android #${RUN_ID}](${RUN_URL})"
+            if [[ -n "${INPUT_NOTES}" ]]; then
+              echo ""
+              echo "${INPUT_NOTES}"
+            fi
+            echo ""
+            echo "### 安装说明"
+            if [[ "${SIGNED_MODE}" == "repository-secret" && -n "${SIGNED_APK}" ]]; then
+              echo "- **\`${SIGNED_APK}\`**：已使用仓库发布密钥签名，可直接安装。"
+            elif [[ "${SIGNED_MODE}" == "self-signed" && -n "${SIGNED_APK}" ]]; then
+              echo "- **\`${SIGNED_APK}\`**：Release 构建并使用本次 CI 自签名证书签名（16 KB 对齐），**可直接安装**（若设备已装其他签名版本需先卸载）。"
+            fi
+            echo "- **\`*-debug-*.apk\`**：CI 调试证书签名，可直接安装测试。"
+            echo "- **\`*-unsigned-*.apk\`**：未签名 Release 原始包，需自行签名后安装。"
+            echo ""
+            echo "### SHA-256"
+            echo '```text'
+            (cd release-assets && sha256sum *.apk)
+            echo '```'
+          } > "${notes_file}"
+
+          shopt -s nullglob
+          assets=(release-assets/*.apk)
+
+          if gh release view "${INPUT_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${INPUT_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${assets[@]}"
+            edit_args=(--title "${title}" --notes-file "${notes_file}")
+            if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--prerelease=false)
+            fi
+            gh release edit "${INPUT_TAG}" --repo "${GITHUB_REPOSITORY}" "${edit_args[@]}"
+          else
+            create_args=(--target "${HEAD_SHA}" --title "${title}" --notes-file "${notes_file}")
+            if [[ "${INPUT_PRERELEASE}" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${INPUT_TAG}" --repo "${GITHUB_REPOSITORY}" "${create_args[@]}" "${assets[@]}"
+          fi
+
+          release_url="$(gh release view "${INPUT_TAG}" --repo "${GITHUB_REPOSITORY}" --json url --jq '.url')"
+          echo "release_url=${release_url}" >> "${GITHUB_OUTPUT}"
+          echo "Published Release: ${release_url}" >> "${GITHUB_STEP_SUMMARY}"
