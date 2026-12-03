@@ -15,9 +15,9 @@ final class VirtualMousePreference {
         this.preferences = preferences;
     }
 
-    /** Upgrading installs have no saved value and stay visible as before. */
+    /** Default to hidden virtual mouse for direct-touch mode. */
     boolean visible() {
-        return preferences.getBoolean(KEY, true);
+        return preferences.getBoolean(KEY, false);
     }
 
     void setVisible(boolean value) {

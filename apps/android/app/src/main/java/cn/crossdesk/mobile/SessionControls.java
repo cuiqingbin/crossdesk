@@ -33,7 +33,10 @@ final class SessionControls extends FrameLayout {
     private final RemoteKeyboard keyboard;
     private final IntConsumer keyboardInsetChanged;
     private VirtualMouseBar mouseBar;
-    private boolean mouseVisible = true, pictureInPicture;
+    private boolean mouseVisible = false, pictureInPicture;
+    private final FrameLayout mouseFab;
+    private boolean mouseFabDockedLeft, mouseFabDragging;
+    private float mouseFabDragX, mouseFabY = -1;
     private ScrollView menuScroll;
     private int menuColumns=3;
     private final ViewTreeObserver.OnGlobalLayoutListener legacyKeyboardLayout=this::legacyKeyboardLayout;
@@ -67,7 +70,7 @@ final class SessionControls extends FrameLayout {
     private TextView[] networkDetails;
     private boolean endpointsExpanded;
     private View encryptionLock,encryptionOpen;
-    private boolean muted,relative=true,secureAttentionVisible;
+    private boolean muted,relative=false,secureAttentionVisible;
     private boolean orbDockedLeft, orbDragging, orbPressed, orbHovered, orbIdle;
     private float orbDragX, orbY;
     private final Runnable hideIdleOrb = () -> setOrbIdle(true);
@@ -106,6 +109,14 @@ final class SessionControls extends FrameLayout {
         noticeLayout.setMargins(ui.dp(12), 0, ui.dp(12), 0);
         privacyNotice.setVisibility(GONE);
         addView(privacyNotice, noticeLayout);
+        mouseFab = new FrameLayout(context);
+        mouseFab.setFocusable(true);
+        mouseFab.setElevation(ui.dp(6));
+        mouseFab.addView(ui.icon("mouse", Color.WHITE), new LayoutParams(ui.dp(20), ui.dp(20), Gravity.CENTER));
+        mouseFab.setVisibility(GONE);
+        addView(mouseFab, new LayoutParams(ui.dp(44), ui.dp(44)));
+        setupMouseFabTouch();
+        updateMouseFabStyle();
         orb = new FrameLayout(context);
         orb.setContentDescription(L10n.tr("展开远程控制菜单"));
         orb.setFocusable(true);
@@ -204,13 +215,17 @@ final class SessionControls extends FrameLayout {
     }
     private void toggleMouse(){cancelMouseInput();closeMenu();actions.virtualMouse();}
     /** The preference is owned by the activity so the settings page shares it. */
-    void setVirtualMouseVisible(boolean value){if(mouseVisible==value)return;mouseVisible=value;positionMouse();}
+    void setVirtualMouseVisible(boolean value){if(mouseVisible==value)return;mouseVisible=value;updateMouseFabStyle();positionMouse();}
     private void positionMouse(){
+        boolean canUseMouse = gameSession != null && !gameSession.isViewOnly() && VirtualMousePreference.shown(true, gameActive,
+                gameVideo != null && gameVideo.nativeTouchEnabled(), pictureInPicture,
+                waiting.getVisibility() != GONE);
+        int fabVis = canUseMouse ? VISIBLE : GONE;
+        if (mouseFab.getVisibility() != fabVis) mouseFab.setVisibility(fabVis);
+        if (canUseMouse) layoutMouseFab();
         if(mouseBar==null)return;
         // Game mode, native touch and picture-in-picture hide the bar temporarily.
-        boolean visible=gameSession != null && !gameSession.isViewOnly() && VirtualMousePreference.shown(mouseVisible,gameActive,
-                gameVideo!=null&&gameVideo.nativeTouchEnabled(),pictureInPicture,
-                waiting.getVisibility()!=GONE);
+        boolean visible = canUseMouse && mouseVisible;
         if (!visible) {
             if (mouseBar.getVisibility() == VISIBLE) cancelMouseInput();
             mouseBar.setVisibility(GONE);
@@ -249,6 +264,7 @@ final class SessionControls extends FrameLayout {
         // Use the letterbox below the video when available, or overlay its lower edge.
         float y = videoBottom > 0 ? Math.min(videoBottom + gap, lowestTop) : lowestTop;
         y = aboveOverlappingControl(y, mouseBar, gap);
+        y = aboveOverlappingControl(y, mouseFab, gap);
         y = aboveOverlappingControl(y, orb, gap);
         privacyNotice.setY(Math.max(0, y));
     }
@@ -497,6 +513,83 @@ final class SessionControls extends FrameLayout {
         int top = Math.round(bound(orbY, ui.dp(8), getHeight() - height - ui.dp(8)));
         orb.layout(left, top, left + width, top + height);
     }
+    private void updateMouseFabStyle() {
+        android.graphics.drawable.GradientDrawable bg = ui.background(mouseVisible ? BLUE : 0xB8202226, 22);
+        bg.setStroke(ui.dp(1), mouseVisible ? 0x99FFFFFF : 0x55FFFFFF);
+        mouseFab.setBackground(bg);
+        mouseFab.setAlpha(mouseVisible ? 1f : 0.85f);
+        mouseFab.setContentDescription(mouseVisible ? L10n.tr("收起鼠标") : L10n.tr("虚拟鼠标"));
+    }
+    private void layoutMouseFab() {
+        if (mouseFab.getVisibility() == GONE) return;
+        int width = mouseFab.getMeasuredWidth(), height = mouseFab.getMeasuredHeight();
+        if (width <= 0 || height <= 0 || getWidth() <= 0 || getHeight() <= 0) return;
+        int margin = ui.dp(8);
+        int maxX = Math.max(margin, getWidth() - width - margin);
+        if (mouseFabY < 0) mouseFabY = (getHeight() - height) * 0.5f;
+        int left = mouseFabDragging ? Math.round(bound(mouseFabDragX, margin, maxX)) : (mouseFabDockedLeft ? margin : maxX);
+        int bottomLimit = keyboard.isOpen() && keyboard.getTop() > 0 ? keyboard.getTop() - height - margin : getHeight() - height - margin;
+        int top = Math.round(bound(mouseFabY, margin, Math.max(margin, bottomLimit)));
+        mouseFab.layout(left, top, left + width, top + height);
+    }
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private void setupMouseFabTouch() {
+        mouseFab.setOnClickListener(v -> toggleMouse());
+        final int dragThreshold = Math.max(ui.dp(10), ViewConfiguration.get(getContext()).getScaledTouchSlop());
+        mouseFab.setOnTouchListener(new View.OnTouchListener() {
+            float startX, startY, originX, originY;
+            boolean moved;
+            int pointer = -1;
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        cancelMouseInput();
+                        pointer = event.getPointerId(0);
+                        startX = event.getRawX(); startY = event.getRawY();
+                        originX = mouseFab.getLeft(); originY = mouseFab.getTop();
+                        moved = false;
+                        mouseFab.setAlpha(1f);
+                        break;
+                    case MotionEvent.ACTION_MOVE: {
+                        int index = event.findPointerIndex(pointer);
+                        if (index < 0) break;
+                        float rawX = event.getRawX() + (event.getX(index) - event.getX());
+                        float rawY = event.getRawY() + (event.getY(index) - event.getY());
+                        float dx = rawX - startX, dy = rawY - startY;
+                        if (!moved && Math.hypot(dx, dy) < dragThreshold) break;
+                        moved = true;
+                        mouseFabDragging = true;
+                        mouseFabDragX = originX + dx;
+                        mouseFabY = bound(originY + dy, ui.dp(8), Math.max(ui.dp(8), getHeight() - mouseFab.getHeight() - ui.dp(8)));
+                        layoutMouseFab();
+                        positionPrivacyNotice();
+                        break;
+                    }
+                    case MotionEvent.ACTION_POINTER_UP:
+                    case MotionEvent.ACTION_UP:
+                        if (event.getPointerId(event.getActionIndex()) != pointer) break;
+                        if (mouseFabDragging) {
+                            mouseFabDockedLeft = mouseFab.getLeft() + mouseFab.getWidth() / 2f < getWidth() / 2f;
+                            mouseFabDragging = false;
+                            layoutMouseFab();
+                            positionPrivacyNotice();
+                        } else if (!moved) {
+                            v.performClick();
+                        }
+                        pointer = -1;
+                        mouseFab.setAlpha(mouseVisible ? 1f : 0.85f);
+                        break;
+                    case MotionEvent.ACTION_CANCEL:
+                        mouseFabDragging = false;
+                        pointer = -1;
+                        layoutMouseFab();
+                        mouseFab.setAlpha(mouseVisible ? 1f : 0.85f);
+                        break;
+                }
+                return true;
+            }
+        });
+    }
     private void setOrbIdle(boolean idle) {
         if (orbIdle == idle) return;
         orbIdle = idle;
@@ -598,6 +691,7 @@ final class SessionControls extends FrameLayout {
         cancelMouseInput();
         if(menu!=null&&menuPage.equals("controls")&&menuColumns!=controlColumns())openMenu("controls");
         layoutOrb();
+        layoutMouseFab();
         if(menu!=null||keyboard.isOpen())requestLayout();
         positionMouse();
     }
@@ -622,6 +716,7 @@ final class SessionControls extends FrameLayout {
         super.onLayout(changed,left,top,right,bottom);
         keyboardInsetChanged.accept(keyboard.isOpen() ? getHeight() - keyboard.getTop() : 0);
         layoutOrb();
+        layoutMouseFab();
         // New/rebuilt menus have real dimensions now; position them in the same frame.
         positionMenu();
         positionMouse();
@@ -629,7 +724,10 @@ final class SessionControls extends FrameLayout {
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused) { orbHovered = false; finishOrbTouch(); }
+        if (!focused) {
+            orbHovered = false; finishOrbTouch();
+            mouseFabDragging = false; layoutMouseFab(); updateMouseFabStyle();
+        }
         else updateOrbIdleTimer();
     }
     @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(android.os.Build.VERSION.SDK_INT<30)getViewTreeObserver().addOnGlobalLayoutListener(legacyKeyboardLayout);updateOrbIdleTimer();}
